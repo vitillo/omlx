@@ -892,7 +892,9 @@ def apply_muse_glimmer_q4_prefill_patch() -> bool:
         return False
 
     variant = _QMM_VARIANT
-    min_tokens = _MIN_TOKENS
+    # Muse Glimmer's 6656->19968 MLP beats stock MLX from 256 tokens onward and
+    # avoids stock MLX's 1024-row tile regression on non-NAX Apple Silicon.
+    min_tokens = 256
     q8_min_tokens = _Q8_MIN_TOKENS
 
     patched = _patch_class(

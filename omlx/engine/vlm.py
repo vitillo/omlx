@@ -359,6 +359,48 @@ def _apply_ernie5_5_reasoning_mode(
         )
 
 
+_MUSE_GLIMMER_REASONING_STRENGTHS = {
+    "low": "low",
+    "minimal": "low",
+    "none": "low",
+    "off": "low",
+    "no_think": "low",
+    "medium": "medium",
+    "moderate": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+    "maximum": "xhigh",
+    "ultra": "xhigh",
+}
+
+
+def _apply_muse_glimmer_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    """Map oMLX reasoning_effort / enable_thinking to Muse Glimmer's reasoning_strength."""
+    if model_type != "muse_glimmer":
+        return
+    enable_thinking = template_kwargs.pop("enable_thinking", None)
+    effort = template_kwargs.pop("reasoning_effort", None)
+    if template_kwargs.get("reasoning_strength"):
+        return
+    if effort is not None:
+        level = str(effort).strip().lower()
+        mapped = _MUSE_GLIMMER_REASONING_STRENGTHS.get(level)
+        if mapped is not None:
+            template_kwargs["reasoning_strength"] = mapped
+        else:
+            raise InvalidRequestError(
+                "Muse Glimmer reasoning_effort must be low, medium, high, or xhigh; "
+                f"got {effort!r}.",
+                field="reasoning_effort",
+            )
+    elif enable_thinking is False:
+        template_kwargs["reasoning_strength"] = "low"
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
@@ -368,6 +410,7 @@ def _apply_template_thinking_mode(
     _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
     _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
+    _apply_muse_glimmer_reasoning_mode(model_type, template_kwargs)
 
 
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):
@@ -1370,7 +1413,7 @@ _QWEN_VISION_MODELS = {
 } | QWEN4_EXP_MODEL_TYPES
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
+_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "muse_glimmer"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -2766,6 +2809,19 @@ class VLMBatchedEngine(BaseEngine):
                 apply_muse_glimmer_q4_prefill_patch()
             except Exception:
                 logger.debug("Qwen q4 MLP prefill patch not applied", exc_info=True)
+
+        if self.model_type == "muse_glimmer":
+            fuse = getattr(
+                getattr(self._vlm_model, "language_model", None),
+                "fuse_projections",
+                None,
+            )
+            if callable(fuse):
+                fused = await loop.run_in_executor(get_mlx_executor(), fuse)
+                if fused:
+                    logger.info(
+                        "Muse Glimmer fused quantized projections: %d groups", fused
+                    )
 
         # Flint MoE decode: sigmoid top-k routing and the weighted combine
         # (plus shared expert and residual) in one launch each per layer.

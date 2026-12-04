@@ -277,8 +277,10 @@ def load_dflash_drafter(
     cast = match_target_dtype(model, target_model)
     if cast:
         logger.info("DFlash drafter cast to fp16 to match the target: %d arrays", cast)
+    quantized_in_place = False
     if quant_enabled and not getattr(model.config, "quantization", None):
         count = quantize_drafter(model, bits=quant_bits, group_size=quant_group_size)
+        quantized_in_place = count > 0
         logger.info(
             "DFlash drafter quantized: %d linear layers at %d bits (group %d)",
             count,
@@ -311,6 +313,8 @@ def load_dflash_drafter(
         getattr(language_model, "_omlx_mtp_max_verify_rows", None),
     )
     mx.eval(model.parameters())
+    if quantized_in_place:
+        mx.clear_cache()
     if qwen35_packed_linear.enabled(target_model):
         packed = qwen35_packed_linear.pack_drafter(model)
         logger.info("DFlash drafter packed 4-bit projections: %d layers", packed)

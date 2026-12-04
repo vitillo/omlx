@@ -18,49 +18,118 @@ from mlx_lm.models.rope_utils import initialize_rope
 from .config import TextConfig
 
 
-@mx.compile
+def _centered_rms_norm_fast(
+    x: mx.array, weight32: mx.array, eps: float
+) -> mx.array:
+    return mx.fast.rms_norm(x, weight32, eps).astype(x.dtype)
+
+
 def _centered_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
-    dtype = x.dtype
-    x = x.astype(mx.float32)
-    variance = mx.mean(mx.square(x), axis=-1, keepdims=True)
-    x = x * mx.rsqrt(variance + eps)
-    x = x * (1.0 + weight.astype(mx.float32))
-    return x.astype(dtype)
+    return _centered_rms_norm_fast(x, 1.0 + weight.astype(mx.float32), eps)
 
 
-@mx.compile
 def _prepare_mlp_input(
     residual: mx.array,
     attention_output: mx.array,
-    post_attention_weight: mx.array,
-    pre_feedforward_weight: mx.array,
+    post_attention_weight32: mx.array,
+    pre_feedforward_weight32: mx.array,
     post_attention_eps: float,
     pre_feedforward_eps: float,
 ) -> tuple[mx.array, mx.array]:
-    hidden_states = residual + _centered_rms_norm(
+    hidden_states = residual + _centered_rms_norm_fast(
         attention_output,
-        post_attention_weight,
+        post_attention_weight32,
         post_attention_eps,
     )
-    mlp_input = _centered_rms_norm(
+    mlp_input = _centered_rms_norm_fast(
         hidden_states,
-        pre_feedforward_weight,
+        pre_feedforward_weight32,
         pre_feedforward_eps,
     )
     return hidden_states, mlp_input
 
 
-@mx.compile
 def _finish_mlp(
     residual: mx.array,
     mlp_output: mx.array,
-    post_feedforward_weight: mx.array,
+    post_feedforward_weight32: mx.array,
     post_feedforward_eps: float,
 ) -> mx.array:
-    return residual + _centered_rms_norm(
+    return residual + _centered_rms_norm_fast(
         mlp_output,
-        post_feedforward_weight,
+        post_feedforward_weight32,
         post_feedforward_eps,
+    )
+
+
+def _can_fuse_quantized(linears: tuple[nn.Module, ...]) -> bool:
+    first = linears[0]
+    if not isinstance(first, nn.QuantizedLinear) or "bias" in first:
+        return False
+    bits = first.bits
+    group_size = first.group_size
+    mode = getattr(first, "mode", "affine")
+    w_cols = first.weight.shape[1]
+    scale_dtype = first.scales.dtype
+    has_biases = "biases" in first
+    for mod in linears[1:]:
+        if not isinstance(mod, nn.QuantizedLinear) or "bias" in mod:
+            return False
+        if (
+            mod.bits != bits
+            or mod.group_size != group_size
+            or getattr(mod, "mode", "affine") != mode
+            or mod.weight.shape[1] != w_cols
+            or mod.scales.dtype != scale_dtype
+            or ("biases" in mod) != has_biases
+        ):
+            return False
+    return True
+
+
+def _fuse_quantized_linears(
+    linears: tuple[nn.QuantizedLinear, ...],
+) -> tuple[mx.array, mx.array, Optional[mx.array], int, int, str, list[int]]:
+    """Concatenate quantized projections along axis 0 and rebind inputs as views."""
+    first = linears[0]
+    sizes = [int(mod.weight.shape[0]) for mod in linears]
+    weight = mx.concatenate([mod.weight for mod in linears], axis=0)
+    scales = mx.concatenate([mod.scales for mod in linears], axis=0)
+    biases = (
+        mx.concatenate([mod.biases for mod in linears], axis=0)
+        if "biases" in first
+        else None
+    )
+    if biases is not None:
+        mx.eval(weight, scales, biases)
+    else:
+        mx.eval(weight, scales)
+
+    # Rebind each original projection to a zero-copy slice of the fused buffer
+    # so memory does not double and per-projection callers stay valid.
+    offset = 0
+    views: list[mx.array] = []
+    for mod, size in zip(linears, sizes):
+        end = offset + size
+        mod.weight = weight[offset:end]
+        mod.scales = scales[offset:end]
+        views.extend((mod.weight, mod.scales))
+        if biases is not None:
+            mod.biases = biases[offset:end]
+            views.append(mod.biases)
+        offset = end
+    # Materialize slice views on the load thread so worker threads never see
+    # unevaluated Slice primitives bound to another thread's stream.
+    mx.eval(*views)
+
+    return (
+        weight,
+        scales,
+        biases,
+        int(first.group_size),
+        int(first.bits),
+        getattr(first, "mode", "affine"),
+        sizes,
     )
 
 
@@ -80,11 +149,19 @@ class CenteredRMSNorm(nn.Module):
         super().__init__()
         self.weight = mx.zeros((dim,))
         self.eps = eps
+        self._weight32_src = None
+        self._weight32_cache = None
+
+    def weight32(self) -> mx.array:
+        if self._weight32_src is not self.weight or self._weight32_cache is None:
+            self._weight32_src = self.weight
+            self._weight32_cache = 1.0 + self.weight.astype(mx.float32)
+        return self._weight32_cache
 
     def __call__(self, x: mx.array) -> mx.array:
-        # Transformers applies the centered scale in FP32 before casting back
-        # to the activation dtype. Casting earlier changes BF16 decode choices.
-        return _centered_rms_norm(x, self.weight, self.eps)
+        # Keep the centered scale in FP32 so mx.fast.rms_norm matches the
+        # transformers FP32 scale order before downcasting to activation dtype.
+        return _centered_rms_norm_fast(x, self.weight32(), self.eps)
 
 
 class MLP(nn.Module):
@@ -93,8 +170,35 @@ class MLP(nn.Module):
         self.gate_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
         self.up_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
+        self._fused_gate_up = None
+
+    def fuse_projections(self) -> bool:
+        if self._fused_gate_up is not None:
+            return True
+        if not _can_fuse_quantized((self.gate_proj, self.up_proj)):
+            return False
+        w, s, b, gs, bits, mode, sizes = _fuse_quantized_linears(
+            (self.gate_proj, self.up_proj)
+        )
+        self._fused_gate_up = (w, s, b, gs, bits, mode, sizes[0])
+        return True
 
     def __call__(self, x: mx.array) -> mx.array:
+        fused = self._fused_gate_up
+        if fused is not None:
+            w, s, b, gs, bits, mode, split_at = fused
+            gu = mx.quantized_matmul(
+                x,
+                w,
+                scales=s,
+                biases=b,
+                transpose=True,
+                group_size=gs,
+                bits=bits,
+                mode=mode,
+            )
+            gate, up = mx.split(gu, [split_at], axis=-1)
+            return self.down_proj(swiglu(gate, up))
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
@@ -124,6 +228,7 @@ class Attention(nn.Module):
             self.n_heads * self.head_dim, dim, bias=args.attention_bias
         )
         self.qk_norm = RMSNormNoScale(args.rms_norm_eps)
+        self._fused_qkvg = None
 
         theta = (
             float(args.layer_rope_theta[layer_idx])
@@ -138,6 +243,17 @@ class Attention(nn.Module):
             max_position_embeddings=args.max_position_embeddings,
         )
 
+    def fuse_projections(self) -> bool:
+        if self._fused_qkvg is not None:
+            return True
+        linears = (self.q_proj, self.k_proj, self.v_proj, self.gate_proj)
+        if not _can_fuse_quantized(linears):
+            return False
+        w, s, b, gs, bits, mode, sizes = _fuse_quantized_linears(linears)
+        splits = [sizes[0], sizes[0] + sizes[1], sizes[0] + sizes[1] + sizes[2]]
+        self._fused_qkvg = (w, s, b, gs, bits, mode, splits)
+        return True
+
     def __call__(
         self,
         x: mx.array,
@@ -145,9 +261,28 @@ class Attention(nn.Module):
         cache: Optional[Any] = None,
     ) -> mx.array:
         batch, length, _ = x.shape
-        queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
-        keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
-        values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+        fused = self._fused_qkvg
+        if fused is not None:
+            w, s, b, gs, bits, mode, splits = fused
+            qkvg = mx.quantized_matmul(
+                x,
+                w,
+                scales=s,
+                biases=b,
+                transpose=True,
+                group_size=gs,
+                bits=bits,
+                mode=mode,
+            )
+            q_raw, k_raw, v_raw, gate_raw = mx.split(qkvg, splits, axis=-1)
+            queries = q_raw.reshape(batch, length, self.n_heads, self.head_dim)
+            keys = k_raw.reshape(batch, length, self.n_kv_heads, self.head_dim)
+            values = v_raw.reshape(batch, length, self.n_kv_heads, self.head_dim)
+        else:
+            queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
+            keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+            values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+            gate_raw = None
 
         queries = self.qk_norm(queries)
         queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
@@ -174,7 +309,8 @@ class Attention(nn.Module):
             mask=mask,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        output = output * mx.sigmoid(self.gate_proj(x))
+        gate = gate_raw if gate_raw is not None else self.gate_proj(x)
+        output = output * mx.sigmoid(gate)
         return self.o_proj(output)
 
 
@@ -206,15 +342,15 @@ class DecoderLayer(nn.Module):
         residual, mlp_input = _prepare_mlp_input(
             residual,
             x,
-            self.post_attention_layernorm.weight,
-            self.pre_feedforward_layernorm.weight,
+            self.post_attention_layernorm.weight32(),
+            self.pre_feedforward_layernorm.weight32(),
             self.post_attention_layernorm.eps,
             self.pre_feedforward_layernorm.eps,
         )
         return _finish_mlp(
             residual,
             self.mlp(mlp_input),
-            self.post_feedforward_layernorm.weight,
+            self.post_feedforward_layernorm.weight32(),
             self.post_feedforward_layernorm.eps,
         )
 
@@ -265,6 +401,10 @@ class TextModel(nn.Module):
 
 
 class LanguageModel(nn.Module):
+    # Keep default DFlash verification inside one 8-row Metal tile; 9 rows
+    # spills into a second tile on Apple Silicon for one extra draft token.
+    _omlx_mtp_max_verify_rows = 8
+
     def __init__(self, args: TextConfig):
         super().__init__()
         self.args = args
@@ -275,16 +415,42 @@ class LanguageModel(nn.Module):
         self.final_logit_softcapping = args.final_logit_softcapping
         self.output_multiplier = args.output_multiplier
 
+    def fuse_projections(self) -> int:
+        """Fuse matching quantized projections per layer in place."""
+        fused = 0
+        norm_weights = []
+        for layer in self.model.layers:
+            if layer.self_attn.fuse_projections():
+                fused += 1
+            if layer.mlp.fuse_projections():
+                fused += 1
+            norm_weights.extend(
+                (
+                    layer.input_layernorm.weight32(),
+                    layer.post_attention_layernorm.weight32(),
+                    layer.pre_feedforward_layernorm.weight32(),
+                    layer.post_feedforward_layernorm.weight32(),
+                )
+            )
+        if norm_weights:
+            mx.eval(*norm_weights)
+        if fused:
+            mx.clear_cache()
+        return fused
+
     def __call__(
         self,
         inputs: Optional[mx.array] = None,
         cache=None,
         inputs_embeds: Optional[mx.array] = None,
+        skip_logits: bool = False,
         **kwargs,
     ) -> LanguageModelOutput:
         if inputs is None:
             inputs = kwargs.get("input_ids")
         hidden_states = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        if skip_logits:
+            return LanguageModelOutput(logits=None)
         logits = self.lm_head(hidden_states) * self.output_multiplier
         softcap = self.final_logit_softcapping
         logits = mx.tanh(logits / softcap) * softcap

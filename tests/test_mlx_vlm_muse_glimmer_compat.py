@@ -1013,3 +1013,125 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+def test_muse_glimmer_skip_logits_skips_lm_head(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+    from omlx.models.vlm import VLMModelAdapter
+
+    model = Model(_tiny_config())
+    lm = model.language_model
+    called = False
+
+    def fail_head(_x):
+        nonlocal called
+        called = True
+        raise AssertionError("lm_head must not run when skip_logits=True")
+
+    lm.lm_head = fail_head
+    ids = mx.array([[1, 2, 3, 4]])
+    out = lm(ids, skip_logits=True)
+    assert out.logits is None
+    assert not called
+
+    adapter = VLMModelAdapter(model)
+    assert adapter.supports_skip_lm_head is True
+    assert adapter(ids, skip_lm_head=True) is None
+
+
+def test_muse_glimmer_fuse_projections_matches_unfused_and_caps_verify_rows(applied):
+    import mlx.nn as nn
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    cfg = TextConfig(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=128,
+        sliding_window=32,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[10000.0, 0],
+    )
+    mx.random.seed(0)
+    lm = LanguageModel(cfg)
+    lm.set_dtype(mx.bfloat16)
+    for layer in lm.layers:
+        for mod, names in (
+            (layer.self_attn, ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")),
+            (layer.mlp, ("gate_proj", "up_proj", "down_proj")),
+        ):
+            for name in names:
+                setattr(
+                    mod,
+                    name,
+                    nn.QuantizedLinear.from_linear(
+                        getattr(mod, name), group_size=64, bits=4, mode="affine"
+                    ),
+                )
+    mx.eval(lm.parameters())
+
+    ids_decode = mx.array([[5]])
+    ids_verify = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    ref_decode = lm(ids_decode).logits
+    ref_verify = lm(ids_verify).logits
+    mx.eval(ref_decode, ref_verify)
+
+    fused = lm.fuse_projections()
+    assert fused == 4  # 2 layers * (attention + mlp)
+    assert lm._omlx_mtp_max_verify_rows == 8
+
+    out_decode = lm(ids_decode).logits
+    out_verify = lm(ids_verify).logits
+    mx.eval(out_decode, out_verify)
+    assert bool(mx.array_equal(out_decode, ref_decode))
+    max_diff = float(
+        mx.max(mx.abs(out_verify.astype(mx.float32) - ref_verify.astype(mx.float32))).item()
+    )
+    assert max_diff <= 0.05
+
+
+def test_muse_glimmer_reasoning_effort_mapping_and_levels():
+    from omlx.admin.routes import reasoning_levels
+    from omlx.engine.vlm import _apply_template_thinking_mode
+    from omlx.exceptions import InvalidRequestError
+
+    assert reasoning_levels({"config_model_type": "muse_glimmer"}) == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert reasoning_levels(
+        {"config_model_type": "muse_glimmer", "thinking_default": True}
+    ) == ["low", "medium", "high", "xhigh"]
+
+    for effort, expected in (
+        ("low", "low"),
+        ("minimal", "low"),
+        ("none", "low"),
+        ("off", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "xhigh"),
+    ):
+        kwargs = {"reasoning_effort": effort, "enable_thinking": True}
+        _apply_template_thinking_mode("muse_glimmer", kwargs)
+        assert kwargs == {"reasoning_strength": expected}
+
+    off_kwargs = {"enable_thinking": False}
+    _apply_template_thinking_mode("muse_glimmer", off_kwargs)
+    assert off_kwargs == {"reasoning_strength": "low"}
+
+    explicit = {"reasoning_strength": "medium", "reasoning_effort": "low"}
+    _apply_template_thinking_mode("muse_glimmer", explicit)
+    assert explicit == {"reasoning_strength": "medium"}
+
+    with pytest.raises(InvalidRequestError):
+        _apply_template_thinking_mode("muse_glimmer", {"reasoning_effort": "bogus"})
+
