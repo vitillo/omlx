@@ -2469,16 +2469,21 @@ async def list_grammar_parsers(is_admin: bool = Depends(require_admin)):
 _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 
 
+_MUSE_GLIMMER_REASONING_LEVELS = ("low", "medium", "high", "xhigh")
+
+
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
-    # K2 Horizon always thinks, so it has no "off" stop.
-    forced = model_type == "k2_horizon"
+    # K2 Horizon and Muse Glimmer always think, so they have no "off" stop.
+    forced = model_type in ("k2_horizon", "muse_glimmer")
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
         _OMLX_THINKING_TOGGLE_TYPES
     )
     if model_type == "k2_horizon":
         efforts = list(REASONING_EFFORTS)
+    elif model_type == "muse_glimmer":
+        efforts = list(_MUSE_GLIMMER_REASONING_LEVELS)
     elif model_type.startswith("deepseek_v41"):
         efforts = list(REASONING_EFFORT_MAPPINGS)
     elif model_type.startswith("deepseek_v4"):
@@ -2508,21 +2513,29 @@ def _model_options(model_info: dict, settings) -> dict:
     """Describe model controls once for the web and native settings clients."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     is_k2 = model_type == "k2_horizon"
-    thinking_modes = ["auto", "on_limit"] if is_k2 else [
-        "auto", "on_unlimit", "on_limit", "off"
-    ]
+    is_muse_glimmer = model_type == "muse_glimmer"
+    thinking_forced = is_k2 or is_muse_glimmer
+    thinking_modes = (
+        ["auto", "on_limit"]
+        if thinking_forced
+        else ["auto", "on_unlimit", "on_limit", "off"]
+    )
     oqh = is_oqh_checkpoint(model_info.get("model_path") or "")
     ane_backend = (
         None if model_info.get("is_helper") or oqh else ane_prefill_backend(model_type)
     )
+    if is_k2:
+        effort_options = list(REASONING_EFFORTS)
+    elif is_muse_glimmer:
+        effort_options = list(_MUSE_GLIMMER_REASONING_LEVELS)
+    else:
+        effort_options = list(REASONING_EFFORT_LEVELS)
     return {
-        "thinking_forced": is_k2,
+        "thinking_forced": thinking_forced,
         "thinking_modes": thinking_modes,
-        "reasoning_effort_options": list(
-            REASONING_EFFORTS if is_k2 else REASONING_EFFORT_LEVELS
-        ),
-        "reasoning_effort_default": "high" if is_k2 else "low",
-        "reasoning_effort_custom": not is_k2,
+        "reasoning_effort_options": effort_options,
+        "reasoning_effort_default": "high" if thinking_forced else "low",
+        "reasoning_effort_custom": not thinking_forced,
         "reasoning_levels": reasoning_levels(model_info),
         "ane_prefill_backend": ane_backend,
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),

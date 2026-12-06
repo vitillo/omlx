@@ -1104,14 +1104,17 @@ def detect_preserve_thinking(
 
 
 REASONING_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
-# `reasoning_effort == 'low'` or `reasoning_effort (not) in ['low', 'high']`.
+# `reasoning_effort == 'low'` or `reasoning_effort (not) in ['low', 'high']`
+# (and `reasoning_strength` as used by Muse Glimmer).
 _EFFORT_CHECK = re.compile(
-    r"reasoning_effort\s*(?:==|(?:not\s+)?in)\s*"
+    r"(?:reasoning_effort|reasoning_strength)\s*(?:==|(?:not\s+)?in)\s*"
     r"([\[(][^\])]*[\])]|'[^']*'|\"[^\"]*\")"
 )
 _QUOTED = re.compile(r"['\"]([^'\"]+)['\"]")
 # `reasoning_effort in levels` where the template sets `levels` to a literal.
-_EFFORT_NAME_CHECK = re.compile(r"reasoning_effort\s+(?:not\s+)?in\s+([A-Za-z_]\w*)")
+_EFFORT_NAME_CHECK = re.compile(
+    r"(?:reasoning_effort|reasoning_strength)\s+(?:not\s+)?in\s+([A-Za-z_]\w*)"
+)
 _DICT_KEY = re.compile(r"['\"]([^'\"]+)['\"]\s*:")
 
 
@@ -1120,12 +1123,16 @@ def detect_reasoning_effort(
 ) -> list[str] | None:
     """Return the effort levels the chat template accepts.
 
-    None means the template does not read ``reasoning_effort``. An empty list
-    means it reads the value but names none of the standard levels.
+    None means the template does not read ``reasoning_effort`` or
+    ``reasoning_strength``. An empty list means it reads the value but names
+    none of the standard levels.
     """
     if template_text is None:
         template_text = _read_chat_template_text(model_path)
-    if not template_text or "reasoning_effort" not in template_text:
+    if not template_text or (
+        "reasoning_effort" not in template_text
+        and "reasoning_strength" not in template_text
+    ):
         return None
     named = set()
     for match in _EFFORT_CHECK.finditer(template_text):

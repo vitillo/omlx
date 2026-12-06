@@ -395,6 +395,47 @@ def _apply_qwen4_moe_reasoning_mode(
         template_kwargs["reasoning_effort"] = mapped
 
 
+_MUSE_GLIMMER_REASONING_STRENGTHS = {
+    "low": "low",
+    "minimal": "low",
+    "none": "low",
+    "off": "low",
+    "no_think": "low",
+    "medium": "medium",
+    "moderate": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+    "maximum": "xhigh",
+    "ultra": "xhigh",
+}
+
+
+def _apply_muse_glimmer_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    if model_type != "muse_glimmer":
+        return
+    enable_thinking = template_kwargs.pop("enable_thinking", None)
+    effort = template_kwargs.pop("reasoning_effort", None)
+    if template_kwargs.get("reasoning_strength"):
+        return
+    if effort is not None:
+        level = str(effort).strip().lower()
+        mapped = _MUSE_GLIMMER_REASONING_STRENGTHS.get(level)
+        if mapped is not None:
+            template_kwargs["reasoning_strength"] = mapped
+        else:
+            raise InvalidRequestError(
+                "Muse Glimmer reasoning_effort must be low, medium, high, or xhigh; "
+                f"got {effort!r}.",
+                field="reasoning_effort",
+            )
+    elif enable_thinking is False:
+        template_kwargs["reasoning_strength"] = "low"
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
@@ -404,6 +445,7 @@ def _apply_template_thinking_mode(
     _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
     _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
+    _apply_muse_glimmer_reasoning_mode(model_type, template_kwargs)
     _apply_qwen4_moe_reasoning_mode(model_type, template_kwargs)
 
 

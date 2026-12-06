@@ -1013,3 +1013,44 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+def test_muse_glimmer_reasoning_effort_mapping_and_levels():
+    from omlx.admin.routes import reasoning_levels
+    from omlx.engine.vlm import _apply_template_thinking_mode
+    from omlx.exceptions import InvalidRequestError
+
+    assert reasoning_levels({"config_model_type": "muse_glimmer"}) == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert reasoning_levels(
+        {"config_model_type": "muse_glimmer", "thinking_default": True}
+    ) == ["low", "medium", "high", "xhigh"]
+
+    for effort, expected in (
+        ("low", "low"),
+        ("minimal", "low"),
+        ("none", "low"),
+        ("off", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "xhigh"),
+    ):
+        kwargs = {"reasoning_effort": effort, "enable_thinking": True}
+        _apply_template_thinking_mode("muse_glimmer", kwargs)
+        assert kwargs == {"reasoning_strength": expected}
+
+    off_kwargs = {"enable_thinking": False}
+    _apply_template_thinking_mode("muse_glimmer", off_kwargs)
+    assert off_kwargs == {"reasoning_strength": "low"}
+
+    explicit = {"reasoning_strength": "medium", "reasoning_effort": "low"}
+    _apply_template_thinking_mode("muse_glimmer", explicit)
+    assert explicit == {"reasoning_strength": "medium"}
+
+    with pytest.raises(InvalidRequestError):
+        _apply_template_thinking_mode("muse_glimmer", {"reasoning_effort": "bogus"})

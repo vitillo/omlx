@@ -264,6 +264,17 @@ class TestModelSettingsPreserveThinking:
             "reasoning_effort in reasoning_effort_map) -%}",
             ["low", "medium", "high", "xhigh"],
         ),
+        # Muse Glimmer reads reasoning_strength without listing levels inline.
+        (
+            "{%- set rs = reasoning_strength if reasoning_strength is defined "
+            "and reasoning_strength else 'high' -%}"
+            "{{- 'Reasoning strength: ' + rs + '.' -}}",
+            [],
+        ),
+        (
+            "{%- if reasoning_strength in ['low', 'medium', 'high', 'xhigh'] -%}",
+            ["low", "medium", "high", "xhigh"],
+        ),
     ],
 )
 def test_detect_reasoning_effort_reads_the_accepted_levels(tmp_path, template, levels):
