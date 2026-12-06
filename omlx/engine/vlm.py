@@ -1407,7 +1407,7 @@ _QWEN_VISION_MODELS = {
 } | QWEN4_EXP_MODEL_TYPES
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
+_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "muse_glimmer"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are

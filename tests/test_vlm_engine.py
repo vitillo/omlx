@@ -3141,7 +3141,9 @@ class TestSplitVisionFeatures:
         for f in result:
             assert f.shape == (1, 10, 64)
 
-    @pytest.mark.parametrize("model_type", ["qwen3_5", "prism_hadamard_qwen35"])
+    @pytest.mark.parametrize(
+        "model_type", ["qwen3_5", "prism_hadamard_qwen35", "muse_glimmer"]
+    )
     def test_qwen_flat_split(self, model_type):
         """Qwen flat (total_tokens, dim) features are split using grid_thw."""
         engine = _make_loaded_engine(model_type=model_type)
