@@ -254,6 +254,38 @@ def test_load_rejects_a_reduced_draft_vocabulary(monkeypatch):
         dflash.load_dflash_drafter("draft", _tiny_target())
 
 
+def test_load_clears_mlx_cache_after_in_place_quantization(tmp_path, monkeypatch):
+    config = _tiny_params(architectures=["DFlash2DraftModel"])
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(nn.utils.tree_flatten(model.parameters())),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    clears = []
+    orig_clear = mx.clear_cache
+
+    def record_clear():
+        clears.append(True)
+        orig_clear()
+
+    monkeypatch.setattr(mx, "clear_cache", record_clear)
+
+    dd.load_dflash_drafter(str(tmp_path), _tiny_target(), quant_enabled=False)
+    assert clears == []
+
+    drafter = dd.load_dflash_drafter(
+        str(tmp_path),
+        _tiny_target(),
+        quant_enabled=True,
+        quant_bits=4,
+        quant_group_size=32,
+    )
+    assert clears == [True]
+    assert isinstance(drafter.model.layers[0].self_attn.q_proj, nn.QuantizedLinear)
+
+
 def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatch):
     config = _tiny_params(architectures=["DFlash2DraftModel"])
     config["dflash_config"]["target_layer_ids"] = [1, 3]
