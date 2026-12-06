@@ -32,6 +32,7 @@ from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.utils import get_model_path
 
+from ...custom_kernels.nax import is_nax_available
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
 from .drafter import DFlashDrafter
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 _FP16_MAX = 65504.0
 _CAUSAL_DFLASH2_BLOCK = 4
+_NON_NAX_DEFAULT_BLOCK = 8
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
@@ -73,20 +75,32 @@ DFlash2Config.from_dict = classmethod(_dflash2_from_dict)
 
 
 def resolve_block_size(
-    model: nn.Module, requested: int | None, max_rows: int | None = None
+    model: nn.Module,
+    requested: int | None,
+    max_rows: int | None = None,
+    *,
+    nax_available: bool | None = None,
 ) -> int:
     """Clamp the block (anchor + proposals) to what Lightning MTP verifies.
 
     ``max_rows`` is the target's own verify limit, when it has one. A causal
     DFlash2 checkpoint defaults to a 4-token block, since its verifies past
-    three drafts do not pay back their cost.
+    three drafts do not pay back their cost. On non-NAX Apple Silicon, a
+    9-row verify spills into a second 8-row Metal tile for one extra draft
+    token, so the default stays at 8 unless explicitly requested.
     """
     trained = int(getattr(model.config, "block_size", 0) or 0)
     default = trained
-    if trained and getattr(model.config, "is_causal", False) and hasattr(
-        model, "candidate_selector"
+    if (
+        trained
+        and getattr(model.config, "is_causal", False)
+        and hasattr(model, "candidate_selector")
     ):
         default = min(trained, _CAUSAL_DFLASH2_BLOCK)
+    if nax_available is None:
+        nax_available = is_nax_available()
+    if not nax_available and default > _NON_NAX_DEFAULT_BLOCK:
+        default = _NON_NAX_DEFAULT_BLOCK
     block = int(requested or default or 0)
     if block <= 1:
         raise ValueError("DFlash block size must cover the anchor and one proposal")
