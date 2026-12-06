@@ -1013,3 +1013,24 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+def test_muse_glimmer_skip_logits_skips_lm_head(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.models.vlm import VLMModelAdapter
+
+    model = Model(_tiny_config())
+    lm = model.language_model
+
+    def fail_head(_x):
+        raise AssertionError("lm_head must not run when skip_logits=True")
+
+    lm.lm_head = fail_head
+    ids = mx.array([[1, 2, 3, 4]])
+    out = lm(ids, skip_logits=True)
+    assert out.logits is None
+
+    adapter = VLMModelAdapter(model)
+    assert adapter.supports_skip_lm_head is True
+    assert adapter(ids, skip_lm_head=True) is None
